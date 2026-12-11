@@ -30,7 +30,9 @@ input{width:100%;box-sizing:border-box;padding:14px;font-size:26px;text-align:ce
   <button id="bPhone">📱 Play on this phone (tilt)</button>
   <button class="alt" id="bScreen">🖥️ Play on this screen + phone controller</button>
   <button class="ghost" id="bCtrl">🎮 Use this phone as controller</button>
-  <p style="font-size:13px">No phone? Arrow keys / WASD + Space.</p>
+  <button class="ghost" id="bInv">Up/down: normal</button>
+  <button class="ghost" id="bSens">Sensitivity: medium</button>
+  <p style="font-size:13px">PS5 / Xbox controller: left stick + R2 boost, L2 slow. Keyboard: arrows/WASD + Space.</p>
 </div></div>
 
 <div class="panel hidden" id="host"><div class="box">
@@ -60,7 +62,8 @@ input{width:100%;box-sizing:border-box;padding:14px;font-size:26px;text-align:ce
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const $=id=>document.getElementById(id);
-const input={roll:0,pitch:0,boost:false};
+const input={roll:0,pitch:0,boost:false,brake:false};
+let inv=false, sens=1;
 let calib=null, mode=null, remote=null;
 
 /* ---------- Gyro (filtered + deadzone + soft curve) ---------- */
@@ -96,10 +99,24 @@ function holdBtn(el,cb){
 /* ---------- Keyboard ---------- */
 const keys={};
 addEventListener('keydown',e=>keys[e.code]=true); addEventListener('keyup',e=>keys[e.code]=false);
+function padInput(){
+  const pads=navigator.getGamepads?navigator.getGamepads():[];
+  for(const g of pads){ if(!g)continue;
+    const dz=v=>Math.abs(v)<0.12?0:v;
+    const x=dz(g.axes[0]||0), y=dz(g.axes[1]||0);
+    const b=i=>g.buttons[i]&&(g.buttons[i].pressed||g.buttons[i].value>0.3);
+    if(x||y||b(7)||b(6)||b(0)){ input.roll=x; input.pitch=y; input.boost=b(7)||b(0); input.brake=b(6); padUsed=true; return true; }
+    if(padUsed){input.roll=0;input.pitch=0;input.boost=false;input.brake=false;return true;}
+  }
+  return false;
+}
+let padUsed=false;
+addEventListener('gamepadconnected',()=>msg('🎮 Controller connected: left stick fly, R2 boost, L2 slow',4000));
 function keyInput(){
+  if(padInput())return;
   if(mode==='phone'||(mode==='screen'&&remote))return;
   input.roll=(keys.ArrowRight||keys.KeyD?1:0)-(keys.ArrowLeft||keys.KeyA?1:0);
-  input.pitch=(keys.ArrowDown||keys.KeyS?1:0)-(keys.ArrowUp||keys.KeyW?1:0);
+  input.pitch=(keys.ArrowDown||keys.KeyS?1:0)-(keys.ArrowUp||keys.KeyW?1:0); input.brake=!!(keys.ShiftLeft||keys.KeyQ);
   input.boost=!!keys.Space;
 }
 
@@ -151,6 +168,9 @@ $('bJoin').onclick=async()=>{
     c.on('close',()=>$('jstat').textContent='Disconnected');
   });
 };
+$('bInv').onclick=()=>{inv=!inv;$('bInv').textContent='Up/down: '+(inv?'inverted (pilot)':'normal');};
+const SL=[['low',0.65],['medium',1],['high',1.4]];let si=1;
+$('bSens').onclick=()=>{si=(si+1)%3;sens=SL[si][1];$('bSens').textContent='Sensitivity: '+SL[si][0];};
 function msg(t,ms){$('msg').textContent=t;clearTimeout(msg.t);msg.t=setTimeout(()=>$('msg').textContent='',ms);}
 
 /* ---------- Game ---------- */
@@ -161,14 +181,14 @@ function startGame(){
   renderer.setPixelRatio(Math.min(devicePixelRatio,1.5)); renderer.setSize(innerWidth,innerHeight);
   document.body.appendChild(renderer.domElement);
   const SKY=0x9cc7ee;
-  const scene=new THREE.Scene(); scene.background=new THREE.Color(SKY); scene.fog=new THREE.Fog(SKY,250,900);
+  const scene=new THREE.Scene(); scene.background=new THREE.Color(SKY); scene.fog=new THREE.Fog(SKY,180,700);
   const cam=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.5,1200);
   addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
   scene.add(new THREE.HemisphereLight(0xffffff,0x556677,0.85));
   const sun=new THREE.DirectionalLight(0xfff2dd,0.75); sun.position.set(200,400,120); scene.add(sun);
 
   /* Road grid texture: one tile = one city block (CH units) */
-  const CH=120, ROAD=16;
+  const CH=140, ROAD=36;
   function roadTex(){
     const c=document.createElement('canvas'); c.width=c.height=256; const g=c.getContext('2d');
     const r=Math.round(256*ROAD/CH);
@@ -254,21 +274,25 @@ function startGame(){
   scene.add(plane);
 
   /* Arcade flight state: heading/pitch/bank angles (no drift, auto-levels) */
-  const S={x:0,y:140,z:0,yaw:0,pitch:0,bank:0,speed:55};
+  const S={x:ROAD/2,y:45,z:0,yaw:0,pitch:0,bank:0,speed:45,vy:0};
   /* Rings ahead of the plane */
   const rings=[], rmat=new THREE.MeshLambertMaterial({color:0xffc300,emissive:0x664400});
   function spawnRing(){
-    const yaw=S.yaw+(Math.random()-.5)*1.0, dist=220+Math.random()*200;
-    const r=new THREE.Mesh(new THREE.TorusGeometry(14,1.6,8,24),rmat);
-    r.position.set(S.x-Math.sin(yaw)*dist, 90+Math.random()*90, S.z-Math.cos(yaw)*dist);
-    r.rotation.y=yaw; scene.add(r); rings.push(r);
+    // ring floats low over a street, ahead of the plane
+    const yaw=S.yaw+(Math.random()-.5)*0.8, dist=180+Math.random()*160;
+    let x=S.x-Math.sin(yaw)*dist, z=S.z-Math.cos(yaw)*dist;
+    const r=new THREE.Mesh(new THREE.TorusGeometry(9,1.2,8,24),rmat);
+    const alongZ=Math.abs(Math.cos(S.yaw))>Math.abs(Math.sin(S.yaw));
+    if(alongZ){x=Math.round((x-ROAD/2)/CH)*CH+ROAD/2;r.rotation.y=0;}
+    else{z=Math.round((z-ROAD/2)/CH)*CH+ROAD/2;r.rotation.y=Math.PI/2;}
+    r.position.set(x,14+Math.random()*26,z); scene.add(r); rings.push(r);
   }
   for(let i=0;i<4;i++)spawnRing();
 
   let score=0, crashed=0;
   const clock=new THREE.Clock(), sm={roll:0,pitch:0};
   const damp=(a,b,k,dt)=>a+(b-a)*(1-Math.exp(-k*dt));
-  function reset(){S.y=140;S.pitch=0;S.bank=0;S.speed=55;crashed=0;}
+  function reset(){S.y=60;S.vy=0;S.pitch=0;S.bank=0;S.speed=45;crashed=0;S.x=Math.round(S.x/CH)*CH+ROAD/2;S.z=Math.round(S.z/CH)*CH+ROAD/2;}
   updateChunks(0,0);
 
   function loop(){
@@ -279,15 +303,17 @@ function startGame(){
     if(crashed>0){crashed-=dt; if(crashed<=0)reset(); renderer.render(scene,cam); return;}
 
     // Bank follows input smoothly and returns to level on its own
-    S.bank=damp(S.bank,-sm.roll*0.9,3,dt);
-    S.yaw+=S.bank*0.9*dt; // bank right -> turn right
-    S.pitch=damp(S.pitch,-sm.pitch*0.55,2.5,dt);
-    const target=input.boost?120:55; S.speed=damp(S.speed,target-S.pitch*25,1.2,dt);
-    const cp=Math.cos(S.pitch);
-    S.x+= -Math.sin(S.yaw)*cp*S.speed*dt;
-    S.z+= -Math.cos(S.yaw)*cp*S.speed*dt;
-    S.y+=  Math.sin(S.pitch)*S.speed*dt;
-    if(S.y>400)S.y=400;
+    // Direct arcade control: stick/tilt = turn rate & climb rate (no momentum fights)
+    const pin=inv?-sm.pitch:sm.pitch;
+    S.yaw-=sm.roll*1.5*sens*dt;                       // turn
+    S.bank=damp(S.bank,-sm.roll*0.75,8,dt);           // visual lean only
+    S.vy=damp(S.vy,-pin*32*sens,6,dt);                // climb / dive
+    const target=input.boost?95:(input.brake?25:45); S.speed=damp(S.speed,target,2,dt);
+    S.pitch=Math.atan2(S.vy,S.speed)*0.8;
+    S.x+= -Math.sin(S.yaw)*S.speed*dt;
+    S.z+= -Math.cos(S.yaw)*S.speed*dt;
+    S.y+=  S.vy*dt;
+    if(S.y>180){S.y=180;S.vy=Math.min(S.vy,0);}
     plane.position.set(S.x,S.y,S.z);
     plane.rotation.set(0,0,0); plane.rotation.order='YXZ';
     plane.rotation.y=S.yaw; plane.rotation.x=S.pitch; plane.rotation.z=S.bank;
@@ -299,21 +325,21 @@ function startGame(){
     for(let i=rings.length-1;i>=0;i--){
       const r=rings[i]; r.rotation.z+=dt;
       const d=r.position.distanceTo(plane.position);
-      if(d<15){scene.remove(r);rings.splice(i,1);score+=input.boost?2:1;$('score').textContent=score;msg('+ring!',600);spawnRing();}
+      if(d<11){scene.remove(r);rings.splice(i,1);score+=input.boost?2:1;$('score').textContent=score;msg('+ring!',600);spawnRing();}
       else if(d>650){scene.remove(r);rings.splice(i,1);spawnRing();}
     }
 
     // Smooth chase camera (does not roll fully with plane -> less sickness)
-    const back=new THREE.Vector3(Math.sin(S.yaw)*24,7-Math.sin(S.pitch)*10,Math.cos(S.yaw)*24);
+    const back=new THREE.Vector3(Math.sin(S.yaw)*18,5-Math.sin(S.pitch)*6,Math.cos(S.yaw)*18);
     const want=plane.position.clone().add(back);
-    cam.position.x=damp(cam.position.x,want.x,4,dt);cam.position.y=damp(cam.position.y,want.y,4,dt);cam.position.z=damp(cam.position.z,want.z,4,dt);
+    cam.position.x=damp(cam.position.x,want.x,7,dt);cam.position.y=damp(cam.position.y,want.y,7,dt);cam.position.z=damp(cam.position.z,want.z,7,dt);
     cam.up.set(Math.cos(S.yaw)*Math.sin(S.bank)*0.35,1,-Math.sin(S.yaw)*Math.sin(S.bank)*0.35).normalize();
     cam.lookAt(S.x-Math.sin(S.yaw)*30,S.y+Math.sin(S.pitch)*30,S.z-Math.cos(S.yaw)*30);
 
     $('spd').textContent=Math.round(S.speed*3.6); $('alt').textContent=Math.round(S.y);
     renderer.render(scene,cam);
   }
-  cam.position.set(0,150,30);
+  cam.position.set(S.x,S.y+5,18);
   loop();
 }
 </script>
