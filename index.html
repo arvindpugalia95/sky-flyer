@@ -174,8 +174,9 @@ function startGame(){
   renderer.setPixelRatio(Math.min(devicePixelRatio,1.5)); renderer.setSize(innerWidth,innerHeight);
   document.body.appendChild(renderer.domElement);
   const scene=new THREE.Scene(); scene.background=new THREE.Color(0x05060c); scene.fog=new THREE.Fog(0x05060c,6,22);
-  const cam=new THREE.PerspectiveCamera(65,innerWidth/innerHeight,0.05,60);
-  cam.position.set(0,1.65,1.9); cam.lookAt(0,1.2,-3);
+  const cam=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.05,60);
+  cam.position.set(0,1.65,2.3); cam.lookAt(0,1.2,-3);
+  const CAM0=cam.position.clone(); let shake=0, hitStop=0;
   addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
   scene.add(new THREE.HemisphereLight(0x8899cc,0x111122,0.5));
   const glow=new THREE.PointLight(SC,1.6,6); scene.add(glow);
@@ -190,6 +191,12 @@ function startGame(){
 
   // Saber
   const pivot=new THREE.Group(); pivot.position.set(0.32,1.15,0.9); scene.add(pivot);
+  const SHOULDER=new THREE.Vector3(0.22,1.3,1.6), REACH=0.65;
+  // gloved hand around the grip
+  const glove=new THREE.Mesh(new THREE.SphereGeometry(0.075,12,10),new THREE.MeshStandardMaterial({color:0x2b1d14,roughness:0.8}));
+  glove.scale.set(1,1,1.6); glove.position.z=-0.02; pivot.add(glove);
+  const guard=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,0.03,14),new THREE.MeshStandardMaterial({color:0x444650,metalness:0.9,roughness:0.3}));
+  guard.rotation.x=-Math.PI/2; guard.position.z=-0.19; pivot.add(guard);
   const L=2.4;
   const hilt=new THREE.Mesh(new THREE.CylinderGeometry(0.035,0.04,0.3,12),new THREE.MeshStandardMaterial({color:0x999aa5,metalness:0.8,roughness:0.3}));
   hilt.rotation.x=-Math.PI/2; hilt.position.z=-0.05; pivot.add(hilt);
@@ -260,24 +267,33 @@ function startGame(){
   let first=true;
   function loop(){
     requestAnimationFrame(loop);
-    const dt=Math.min(clock.getDelta(),0.05); t+=dt;
+    const dt=Math.min(clock.getDelta(),0.05);
+    if(hitStop>0){hitStop-=dt;renderer.render(scene,cam);return;}  // tiny freeze on impact = weight
+    t+=dt;
 
     // ---- saber orientation ----
     padAim();
     if((mode==='screen'&&remote&&hasOri)||(mode==='phone'&&hasOri)){
       const rel=calQ.clone().multiply(devQ);          // rotation since re-center (body frame)
+      // amplify the swing a little so small wrist moves feel big
+      const ang=2*Math.acos(Math.min(1,Math.abs(rel.w)));
+      if(ang>1e-4){const ax=new THREE.Vector3(rel.x,rel.y,rel.z).normalize(); if(rel.w<0)ax.negate(); rel.setFromAxisAngle(ax,Math.min(Math.PI,ang*1.25));}
       tgtQ.copy(M).multiply(rel).multiply(Mi);        // phone top edge -> saber blade
-      pivot.quaternion.slerp(tgtQ,1-Math.exp(-30*dt));
     }else{
       tgtQ.setFromEuler(new THREE.Euler(aim.y*1.4+0.2,-aim.x*1.5,-aim.x*0.4,'YXZ'));
-      pivot.quaternion.slerp(tgtQ,1-Math.exp(-25*dt));
     }
+    // adaptive smoothing: calm when still (no jitter), instant when swinging hard
+    const diff=pivot.quaternion.angleTo(tgtQ);
+    pivot.quaternion.slerp(tgtQ,1-Math.exp(-(7+Math.min(60,diff*140))*dt));
+    // the hand travels on an arc around the shoulder, so the whole sword sweeps across the screen
+    const bdir=new THREE.Vector3(0,0,-1).applyQuaternion(pivot.quaternion);
+    pivot.position.copy(SHOULDER).addScaledVector(bdir,REACH); pivot.position.y-=0.12;
     pivot.updateMatrixWorld();
     base.set(0,0,-0.25).applyMatrix4(pivot.matrixWorld);
     tip.set(0,0,-0.2-L).applyMatrix4(pivot.matrixWorld);
     if(first){prevTip.copy(tip);first=false;}
     const tipSpeed=tip.distanceTo(prevTip)/Math.max(dt,0.001);
-    const swingDir=tmp.copy(tip).sub(prevTip).normalize();
+    const swingDir=tip.clone().sub(prevTip).normalize();
     glow.position.copy(base).lerp(tip,0.5);
     if(hum){hum.g.gain.value=0.03+Math.min(0.12,tipSpeed*0.008);hum.f.frequency.value=300+Math.min(1500,tipSpeed*120);hum.o1.frequency.value=88+Math.min(40,tipSpeed*2);}
 
@@ -304,7 +320,7 @@ function startGame(){
         }
         if(hitY>0){
           slice(d,hitY,new THREE.Vector3(swingDir.x,0,swingDir.z)); dummies.splice(i,1);
-          burst(new THREE.Vector3(p.x,hitY,p.z),COLORS[ci][1]); hitSound();
+          burst(new THREE.Vector3(p.x,hitY,p.z),COLORS[ci][1]); hitSound(); hitStop=0.05; shake=0.12;
           combo++; comboT=1.6; bestCombo=Math.max(bestCombo,combo); score+=combo>=3?2:1;
           $('score').textContent=score; $('combo').textContent=combo>=2?combo+'x COMBO':'';
           if(remote&&remote.open)remote.send({hit:1});
@@ -327,6 +343,10 @@ function startGame(){
       if(d.life<0){scene.remove(d.o);debris.splice(i,1);}}
     for(let i=sparks.length-1;i>=0;i--){const s=sparks[i];s.userData.life-=dt;s.userData.v.y-=9*dt;s.position.addScaledVector(s.userData.v,dt);if(s.userData.life<0){scene.remove(s);sparks.splice(i,1);}}
 
+    // camera: slight follow of the blade + impact shake
+    shake=Math.max(0,shake-dt*0.8);
+    cam.position.set(CAM0.x+(Math.random()-.5)*shake+tip.x*0.04,CAM0.y+(Math.random()-.5)*shake,CAM0.z);
+    cam.lookAt(tip.x*0.12,1.25,-3);
     prevTip.copy(tip);
     renderer.render(scene,cam);
   }
