@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Sky Flyer – Gyro Flight</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87b7e8;font-family:system-ui,sans-serif;color:#fff;touch-action:none}
+  #hud{position:fixed;top:10px;left:12px;font-size:18px;text-shadow:0 1px 3px #000;z-index:5;pointer-events:none}
+  .panel{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(10,25,50,.78);z-index:10}
+  .box{background:#12233f;padding:24px 26px;border-radius:16px;max-width:420px;width:88%;text-align:center;box-shadow:0 10px 40px #0008}
+  h1{margin:0 0 6px;font-size:28px} p{opacity:.85;line-height:1.4}
+  button{display:block;width:100%;margin:10px 0;padding:14px;font-size:17px;border:0;border-radius:10px;background:#ff9f1c;color:#111;font-weight:700;cursor:pointer}
+  button.alt{background:#2ec4b6} button.ghost{background:#334a6e;color:#fff}
+  input{width:100%;box-sizing:border-box;padding:14px;font-size:26px;text-align:center;letter-spacing:6px;border-radius:10px;border:0;text-transform:uppercase}
+  .code{font-size:46px;letter-spacing:10px;font-weight:800;color:#ffbf69;margin:10px 0}
+  .hidden{display:none!important}
+  #ctrl{position:fixed;inset:0;background:#0b1a30;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;z-index:20}
+  #boost{width:70%;height:120px;font-size:24px}
+  #msg{position:fixed;bottom:16px;width:100%;text-align:center;font-size:15px;text-shadow:0 1px 3px #000;z-index:5;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="hud">Score: <b id="score">0</b> &nbsp; Speed: <b id="spd">0</b></div>
+<div id="msg"></div>
+
+<!-- Main menu -->
+<div class="panel" id="menu"><div class="box">
+  <h1>✈️ Sky Flyer</h1>
+  <p>Fly through the golden rings. Tilt to steer, hold to boost.</p>
+  <button id="bPhone">📱 Play on this phone (tilt)</button>
+  <button class="alt" id="bScreen">🖥️ Play on this screen + phone controller</button>
+  <button class="ghost" id="bCtrl">🎮 Use this phone as controller</button>
+  <p style="font-size:13px">On a laptop with no phone? Arrow keys / WASD + Space work too.</p>
+</div></div>
+
+<!-- Host waiting -->
+<div class="panel hidden" id="host"><div class="box">
+  <h1>Connect your phone</h1>
+  <p>Open this same page on your phone, tap <b>“Use this phone as controller”</b>, and enter:</p>
+  <div class="code" id="code">····</div>
+  <p id="hstat">Setting up…</p>
+  <button class="ghost" id="bKeys">Skip – play with keyboard</button>
+</div></div>
+
+<!-- Controller join -->
+<div class="panel hidden" id="join"><div class="box">
+  <h1>Controller</h1>
+  <p>Enter the code shown on the big screen</p>
+  <input id="jcode" maxlength="4" autocomplete="off">
+  <button id="bJoin">Connect</button>
+  <p id="jstat"></p>
+</div></div>
+
+<!-- Controller screen -->
+<div id="ctrl" class="hidden">
+  <div style="font-size:20px">🎮 Connected — hold phone like a steering wheel (landscape)</div>
+  <div id="tilt" style="opacity:.7">tilt: 0, 0</div>
+  <button id="boost">HOLD TO BOOST</button>
+  <button class="ghost" id="recal" style="width:70%">Re-center</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const input={roll:0,pitch:0,boost:false};
+let calib=null, mode=null;
+
+/* ---------- Gyro ---------- */
+async function askGyro(){
+  if (typeof DeviceOrientationEvent!=='undefined' && typeof DeviceOrientationEvent.requestPermission==='function'){
+    try{ const r=await DeviceOrientationEvent.requestPermission(); if(r!=='granted'){alert('Motion permission denied');return false;} }catch(e){alert('Motion permission error: '+e);return false;}
+  }
+  return true;
+}
+function readTilt(e){
+  // Works in landscape: use screen orientation to map beta/gamma
+  const ang=(screen.orientation&&screen.orientation.angle)||window.orientation||0;
+  let roll,pitch;
+  if(ang===90){roll=e.beta;pitch=-e.gamma;}
+  else if(ang===-90||ang===270){roll=-e.beta;pitch=e.gamma;}
+  else {roll=e.gamma;pitch=e.beta;}
+  if(!calib) calib={roll,pitch};
+  const clamp=v=>Math.max(-1,Math.min(1,v));
+  return {roll:clamp((roll-calib.roll)/35), pitch:clamp((pitch-calib.pitch)/35)};
+}
+function startGyro(cb){ window.addEventListener('deviceorientation',e=>{ if(e.beta==null)return; cb(readTilt(e)); }); }
+function holdBtn(el,cb){
+  const on=e=>{e.preventDefault();cb(true)}, off=e=>{e.preventDefault();cb(false)};
+  el.addEventListener('touchstart',on);el.addEventListener('touchend',off);
+  el.addEventListener('mousedown',on);el.addEventListener('mouseup',off);
+}
+
+/* ---------- Keyboard fallback ---------- */
+const keys={};
+addEventListener('keydown',e=>keys[e.code]=true); addEventListener('keyup',e=>keys[e.code]=false);
+function keyInput(){
+  if(mode==='phone'||(mode==='screen'&&remote))return;
+  input.roll=(keys.ArrowRight||keys.KeyD?1:0)-(keys.ArrowLeft||keys.KeyA?1:0);
+  input.pitch=(keys.ArrowDown||keys.KeyS?1:0)-(keys.ArrowUp||keys.KeyW?1:0);
+  input.boost=!!keys.Space;
+}
+
+/* ---------- Menu actions ---------- */
+let remote=null;
+$('bPhone').onclick=async()=>{
+  if(!await askGyro())return;
+  mode='phone'; $('menu').classList.add('hidden');
+  startGyro(t=>{input.roll=t.roll;input.pitch=t.pitch;});
+  holdBtn(document.body,v=>input.boost=v);
+  msg('Hold phone flat-ish in landscape. Touch screen to boost. Tap twice fast to re-center.',5000);
+  let last=0; document.body.addEventListener('touchend',()=>{const n=Date.now(); if(n-last<300)calib=null; last=n;});
+  startGame();
+};
+$('bScreen').onclick=()=>{
+  mode='screen'; $('menu').classList.add('hidden'); $('host').classList.remove('hidden');
+  const code=Array.from({length:4},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ'[Math.random()*24|0]).join('');
+  $('code').textContent=code;
+  try{
+    const peer=new Peer('skyflyer-'+code);
+    peer.on('open',()=>$('hstat').textContent='Waiting for phone…');
+    peer.on('error',e=>$('hstat').textContent='Connection error: '+e.type+' (you can still use keyboard)');
+    peer.on('connection',c=>{
+      remote=c;
+      c.on('data',d=>{input.roll=d.r;input.pitch=d.p;input.boost=d.b;});
+      c.on('close',()=>{remote=null;msg('Phone disconnected – keyboard active',3000);});
+      $('host').classList.add('hidden'); msg('Phone connected! Fly!',2500); startGame();
+    });
+  }catch(e){$('hstat').textContent='Network library failed to load – use keyboard.';}
+};
+$('bKeys').onclick=()=>{$('host').classList.add('hidden');startGame();};
+$('bCtrl').onclick=()=>{ $('menu').classList.add('hidden'); $('join').classList.remove('hidden'); };
+$('bJoin').onclick=async()=>{
+  if(!await askGyro())return;
+  const code=$('jcode').value.trim().toUpperCase(); if(code.length!==4){$('jstat').textContent='Enter 4 letters';return;}
+  $('jstat').textContent='Connecting…';
+  const peer=new Peer();
+  peer.on('error',e=>$('jstat').textContent='Error: '+e.type);
+  peer.on('open',()=>{
+    const c=peer.connect('skyflyer-'+code,{reliable:false});
+    c.on('open',()=>{
+      $('join').classList.add('hidden'); $('ctrl').classList.remove('hidden');
+      const st={r:0,p:0,b:false};
+      startGyro(t=>{st.r=t.roll;st.p=t.pitch;$('tilt').textContent='tilt: '+t.roll.toFixed(2)+', '+t.pitch.toFixed(2);});
+      holdBtn($('boost'),v=>st.b=v);
+      $('recal').onclick=()=>calib=null;
+      setInterval(()=>c.open&&c.send(st),33);
+      try{navigator.wakeLock&&navigator.wakeLock.request('screen');}catch(e){}
+    });
+    c.on('close',()=>$('jstat').textContent='Disconnected');
+  });
+};
+function msg(t,ms){ $('msg').textContent=t; clearTimeout(msg.t); msg.t=setTimeout(()=>$('msg').textContent='',ms); }
+
+/* ---------- Game ---------- */
+let started=false;
+function startGame(){
+  if(started)return; started=true;
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(innerWidth,innerHeight);
+  document.body.appendChild(renderer.domElement);
+  const scene=new THREE.Scene(); scene.background=new THREE.Color(0x87b7e8); scene.fog=new THREE.Fog(0x87b7e8,200,1400);
+  const cam=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.5,3000);
+  addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+  scene.add(new THREE.HemisphereLight(0xffffff,0x3a5f2a,0.9));
+  const sun=new THREE.DirectionalLight(0xffffff,0.8); sun.position.set(100,300,50); scene.add(sun);
+
+  // Terrain
+  const tg=new THREE.PlaneGeometry(6000,6000,120,120); tg.rotateX(-Math.PI/2);
+  const pos=tg.attributes.position, cols=[];
+  for(let i=0;i<pos.count;i++){
+    const x=pos.getX(i),z=pos.getZ(i);
+    const h=Math.sin(x*0.004)*40+Math.cos(z*0.005)*40+Math.sin((x+z)*0.011)*18+Math.max(0,Math.sin(x*0.0015)*Math.cos(z*0.002))*160;
+    pos.setY(i,h);
+    const c=h>130?[1,1,1]:h>60?[.45,.4,.35]:h<-30?[.2,.45,.8]:[.3,.6+Math.random()*.08,.25];
+    cols.push(...c);
+  }
+  tg.setAttribute('color',new THREE.Float32BufferAttribute(cols,3)); tg.computeVertexNormals();
+  scene.add(new THREE.Mesh(tg,new THREE.MeshLambertMaterial({vertexColors:true,flatShading:true})));
+  const groundH=(x,z)=>Math.sin(x*0.004)*40+Math.cos(z*0.005)*40+Math.sin((x+z)*0.011)*18+Math.max(0,Math.sin(x*0.0015)*Math.cos(z*0.002))*160;
+
+  // Clouds
+  const cm=new THREE.MeshLambertMaterial({color:0xffffff,transparent:true,opacity:.9});
+  for(let i=0;i<60;i++){const g=new THREE.Group();for(let j=0;j<4;j++){const s=new THREE.Mesh(new THREE.SphereGeometry(15+Math.random()*15,8,6),cm);s.position.set(j*20,Math.random()*8,Math.random()*15);g.add(s);}g.position.set((Math.random()-.5)*4000,220+Math.random()*150,(Math.random()-.5)*4000);scene.add(g);}
+
+  // Plane
+  const plane=new THREE.Group();
+  const body=new THREE.MeshLambertMaterial({color:0xe63946}), wing=new THREE.MeshLambertMaterial({color:0xf1faee});
+  const fus=new THREE.Mesh(new THREE.CylinderGeometry(1.2,0.6,10,10),body); fus.rotation.x=Math.PI/2; plane.add(fus);
+  const nose=new THREE.Mesh(new THREE.ConeGeometry(1.2,2.5,10),body); nose.rotation.x=-Math.PI/2; nose.position.z=-6.2; plane.add(nose);
+  const w=new THREE.Mesh(new THREE.BoxGeometry(14,0.3,2.5),wing); w.position.z=-1; plane.add(w);
+  const tw=new THREE.Mesh(new THREE.BoxGeometry(5,0.2,1.3),wing); tw.position.z=4.3; plane.add(tw);
+  const fin=new THREE.Mesh(new THREE.BoxGeometry(0.2,2.4,1.5),body); fin.position.set(0,1.2,4.3); plane.add(fin);
+  const prop=new THREE.Mesh(new THREE.BoxGeometry(4,0.3,0.1),new THREE.MeshLambertMaterial({color:0x222222})); prop.position.z=-7.5; plane.add(prop);
+  plane.position.set(0,150,0); scene.add(plane);
+
+  // Rings
+  const rings=[], rmat=new THREE.MeshLambertMaterial({color:0xffc300,emissive:0x664400});
+  let nextPos=new THREE.Vector3(0,150,-150);
+  function addRing(){
+    const r=new THREE.Mesh(new THREE.TorusGeometry(14,1.6,8,24),rmat);
+    nextPos=nextPos.clone().add(new THREE.Vector3((Math.random()-.5)*160,(Math.random()-.5)*60,-180-Math.random()*80));
+    nextPos.y=Math.max(groundH(nextPos.x,nextPos.z)+50,Math.min(320,nextPos.y));
+    r.position.copy(nextPos); r.lookAt(nextPos.clone().add(new THREE.Vector3(0,0,1))); scene.add(r); rings.push(r);
+  }
+  for(let i=0;i<8;i++)addRing();
+
+  let speed=60, score=0, crashed=0;
+  const q=new THREE.Quaternion(), clock=new THREE.Clock();
+  const sm={roll:0,pitch:0};
+  function reset(){plane.position.set(nextPos.x,nextPos.y+20,nextPos.z+400);plane.quaternion.identity();speed=60;}
+  reset(); plane.position.set(0,150,60);
+
+  function loop(){
+    requestAnimationFrame(loop);
+    const dt=Math.min(clock.getDelta(),0.05);
+    keyInput();
+    sm.roll+= (input.roll-sm.roll)*Math.min(1,dt*6);
+    sm.pitch+=(input.pitch-sm.pitch)*Math.min(1,dt*6);
+    if(crashed>0){crashed-=dt; if(crashed<=0)reset(); renderer.render(scene,cam); return;}
+    // rotate: roll around local Z, pitch around local X, slight yaw from bank
+    const rollRate=-sm.roll*2.2, pitchRate=-sm.pitch*1.4;
+    q.setFromEuler(new THREE.Euler(pitchRate*dt,0,rollRate*dt)); plane.quaternion.multiply(q);
+    // auto-turn from bank
+    const right=new THREE.Vector3(1,0,0).applyQuaternion(plane.quaternion);
+    const yaw=-right.y*1.2*dt; q.setFromAxisAngle(new THREE.Vector3(0,1,0),yaw); plane.quaternion.premultiply(q);
+    const target=input.boost?140:65; speed+=(target-speed)*dt*1.5;
+    const fwd=new THREE.Vector3(0,0,-1).applyQuaternion(plane.quaternion);
+    speed+= -fwd.y*20*dt; // dive speeds up
+    plane.position.addScaledVector(fwd,speed*dt);
+    prop.rotation.z+=dt*40;
+    if(plane.position.y<groundH(plane.position.x,plane.position.z)+3){ crashed=1.5; msg('💥 Crashed! Score reset',1500); score=0; $('score').textContent=0; }
+    if(plane.position.y>600)plane.position.y=600;
+    // rings
+    for(let i=rings.length-1;i>=0;i--){
+      const r=rings[i], d=r.position.distanceTo(plane.position);
+      if(d<14){scene.remove(r);rings.splice(i,1);score+=input.boost?2:1;$('score').textContent=score;msg('+1 ring!',700);addRing();}
+      else if(r.position.z-plane.position.z>300 && plane.position.distanceTo(r.position)>300){scene.remove(r);rings.splice(i,1);addRing();}
+      r.rotation.z+=dt;
+    }
+    if(rings.length&&plane.position.distanceTo(rings[0].position)>1500){rings.forEach(r=>scene.remove(r));rings.length=0;nextPos=plane.position.clone().addScaledVector(fwd,50);for(let i=0;i<8;i++)addRing();}
+    // camera chase
+    const off=new THREE.Vector3(0,6,22).applyQuaternion(plane.quaternion).add(plane.position);
+    cam.position.lerp(off,Math.min(1,dt*5));
+    const up=new THREE.Vector3(0,1,0).applyQuaternion(plane.quaternion); cam.up.lerp(up,dt*3);
+    cam.lookAt(plane.position.clone().addScaledVector(fwd,20));
+    $('spd').textContent=Math.round(speed*3.6);
+    renderer.render(scene,cam);
+  }
+  loop();
+}
+</script>
+</body>
+</html>
